@@ -19,7 +19,7 @@ A Telegram bot that downloads videos and photos from Instagram, TikTok, X (Twitt
 ## ✨ Features
 
 - **Instagram** — reels, posts, photo carousels, **stories & highlights** — all served anonymously first (no login or cookies needed for public content, even from cloud IPs)
-- **TikTok** — videos **and photo-mode posts**, from cloud/datacenter IPs without cookies
+- **TikTok** — videos **and photo-mode posts**, from cloud/datacenter IPs without cookies. Photo posts arrive as an album to look at **plus the original full-resolution files** (often 2160×3840, no watermark) — Telegram re-encodes photos and shrinks them to 2560 px, files arrive byte for byte
 - **X / Twitter** — grabs **every attachment in a tweet**: photos, videos, GIFs, and mixed photo+video posts; fast path through the fxtwitter API
 - **Multiple links per message** — paste up to 10 links in one message; each is downloaded and sent in order, and one bad link doesn't stop the rest
 - **YouTube** — picks the highest-resolution H.264 stream so videos play everywhere, including iOS
@@ -37,11 +37,11 @@ Each platform routes through its fastest source first and degrades gracefully to
 flowchart LR
     A[Link received] --> B{Platform?}
     B -- "Instagram (all types)" --> S["saveinsta.to (anonymous)"]
-    B -- "TikTok" --> TK["TikTok embed player → tikwm.com"]
+    B -- "TikTok" --> TK["TikTok post page → tikwm.com"]
     B -- "X / Twitter" --> FX[fxtwitter API]
     B -- "YouTube" --> Y[yt-dlp]
     S -. fallback .-> Y
-    TK -. fallback .-> Y
+    TK -. "fallback (videos)" .-> Y
     FX -. fallback .-> Y
     A --> C{"sent before?"}
     C -- "yes" --> FID["resend by file_id (no download, no upload)"] --> OK
@@ -144,6 +144,7 @@ Same recipe: provide `BOT_TOKEN`, prefer the Docker image (ffmpeg included), and
 - **Memory** — downloads stream to disk in 1 MB chunks and yt-dlp fetches at most 4 fragments at a time. On free/small tiers keep `MAX_CONCURRENT_DOWNLOADS=1` and `ENABLE_COMPRESSION=false`.
 - **Disk** — partial files from failed downloads are swept automatically after 2 hours; no cron needed.
 - **Instagram** — all content types route through the anonymous saveinsta.to downloader first, so public posts/reels/stories work from datacenter IPs without cookies. `COOKIES_FILE` only matters for private-account content via the yt-dlp fallback.
+- **TikTok** — media comes from the JSON TikTok embeds in each post page, fetched with a Chrome-impersonating client (`curl_cffi`); the proof-of-work page TikTok sometimes shows cloud IPs is solved automatically. Photo-post slides are on public CDN URLs, so Telegram fetches the album itself; the full-resolution files that follow are uploaded (Telegram won't fetch image documents by URL), costing their size in egress — typically 0.3–3 MB per slide. Video URLs are tied to the page's cookies, so videos are uploaded too.
 - **yt-dlp** — platforms change constantly; if extractions start failing, upgrade `yt-dlp` first (`pip install -U yt-dlp`).
 
 ---
@@ -155,7 +156,7 @@ Same recipe: provide `BOT_TOKEN`, prefer the Docker image (ffmpeg included), and
 | Exit code **137** / "Killed" | Out of memory | Keep concurrency at 1, disable compression, or upsize the instance. |
 | Instagram posts always fail on the server | saveinsta.to hiccup or private account | Public content needs no cookies — retry in a minute. Private accounts always need `COOKIES_FILE`; also verify `TEMP_DIR` is writable. |
 | "No video could be found" (X) | Text-only tweet, or fxtwitter is down | Photo tweets normally work via fxtwitter; if it's down, only videos are recoverable through yt-dlp. |
-| TikTok fails without cookies | Embed player, tikwm.com and yt-dlp all blocked | Rare; set `TIKTOK_COOKIES_FILE` as a last resort. |
+| TikTok fails without cookies | TikTok's page, tikwm.com and yt-dlp all blocked | Usually transient — retry. Check the logs for `tiktok web:` lines (e.g. `x-cache='TCP_DENIED'` means TikTok's edge refused every browser fingerprint). `TIKTOK_COOKIES_FILE` helps videos via yt-dlp; photo posts don't use it. |
 | `TelegramConflictError` on startup | Two pollers on one token | Stop the duplicate process (local run vs. deployed instance). |
 | Video plays on Android but not iPhone | Codec | Format selection already prefers H.264 MP4 — report the URL as a bug. |
 

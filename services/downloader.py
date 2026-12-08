@@ -17,7 +17,7 @@ from platforms import instagram as ig_mod
 from platforms import tiktok as tt_mod
 from platforms import twitter as tw_mod
 from platforms import youtube as yt_mod
-from services import ig_stories
+from services import ig_stories, tiktok_web
 from utils.config import Settings
 from utils.urltools import normalize_http_url
 
@@ -27,9 +27,6 @@ _IG_STORY_RE = re.compile(r"instagram\.com/stories/", re.I)
 # Used to give a clear "not downloadable" error before wasting a download attempt.
 _IG_PROFILE_RE = re.compile(r"instagram\.com/([^/?#]+)/?(?:\?|#|$)", re.I)
 _IG_CONTENT_PATH_RE = re.compile(r"instagram\.com/(?:p|reel|tv|stories|reels|share)/", re.I)
-# Video posts only: /photo/ links deliberately don't match, so photo-mode
-# posts skip the embed-player path and go straight to tikwm/yt-dlp.
-_TT_VIDEO_ID_RE = re.compile(r"tiktok\.com/(?:@[^/?#]*/video|v)/(\d+)", re.I)
 _TW_STATUS_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/(?:i/(?:web/)?status|(?P<user>[^/?#]+)/status)/(?P<id>\d+)(?:[/?#].*)?$",
     re.I,
@@ -43,6 +40,33 @@ _IG_HELP_NO_COOKIES = (
 _IG_HELP_HAS_COOKIES = (
     " COOKIES_FILE is set — cookies may be expired or invalid; re-export from your browser."
 )
+
+_TT_PHOTO_FAILED = (
+    "Could not download this TikTok photo post. TikTok's page didn't hand the post "
+    "to this server and the tikwm.com fallback is down — TikTok may be rate-limiting "
+    "the server. This usually resolves on retry."
+)
+
+
+def _tiktok_refusal_message(refusal: str, photo_post: bool) -> str:
+    """User-facing text for TikTok's page refusing a post (tiktok_web.REFUSED_*)."""
+    if refusal == tiktok_web.REFUSED_PRIVATE:
+        return "This TikTok is private, so it can't be downloaded."
+    if refusal == tiktok_web.REFUSED_LOGIN:
+        if photo_post:
+            return (
+                "TikTok only shows this photo post to logged-in users (it may be "
+                "age-restricted), so it can't be downloaded."
+            )
+        return (
+            "TikTok only shows this video to logged-in users (it may be age-restricted). "
+            "Set TIKTOK_COOKIES_FILE to a cookies.txt exported while logged in at "
+            "tiktok.com to download videos like this."
+        )
+    return (
+        "This TikTok is unavailable — it was deleted, the link is wrong, or TikTok "
+        "hides it in this server's region."
+    )
 
 
 class DownloadError(Exception):
@@ -265,17 +289,20 @@ def _map_download_failure(platform: Platform, err: Exception, settings: Settings
                 "TIKTOK_COOKIES_FILE (or COOKIES_FILE) in your environment to bypass this.",
                 retryable=False,
             ) from err
-        if "/photo/" in url.lower():
+        if "unsupported url" in msg:
+            # yt-dlp names the URL it landed on: a share link that only it
+            # resolved can turn out to be a photo post, which it can't handle.
+            if "/photo/" in msg:
+                raise DownloadError(_TT_PHOTO_FAILED, retryable=True) from err
             raise DownloadError(
-                "Could not download this TikTok photo post. Photo posts come only from "
-                "tikwm.com, which returned nothing — it may be down or blocking this "
-                "server, or the post is private.",
+                "That TikTok link isn't a video or photo post — profiles, sounds, and "
+                "hashtag pages can't be downloaded. Send a link to a single post.",
                 retryable=False,
             ) from err
         raise DownloadError(
-            "Could not download this TikTok. TikTok's player, tikwm.com, and the direct "
-            "fetch all failed — the post may be private or region-locked, or TikTok is "
-            "rate-limiting this server. This usually resolves on retry.",
+            "Could not download this TikTok. TikTok's page, tikwm.com, and yt-dlp all "
+            "failed — the post may be region-locked, or TikTok is rate-limiting this "
+            "server. This usually resolves on retry.",
             retryable=True,
         ) from err
 
@@ -284,6 +311,10 @@ def _map_download_failure(platform: Platform, err: Exception, settings: Settings
             "This content is private or requires login.",
             retryable=False,
         ) from err
+
+    # No extractor handles this URL; asking again gets the same answer.
+    if "unsupported url" in msg:
+        raise DownloadError(f"Unsupported URL: {raw[:280]}", retryable=False) from err
 
     raise DownloadError(f"Download failed: {raw[:500]}", retryable=True) from err
 
@@ -301,6 +332,11 @@ class DownloadResult:
     # bandwidth at all (Render and friends bill egress only). Empty for yt-dlp
     # results, whose formats are fragmented/expiring and not URL-sendable.
     source_urls: dict[Path, str] = field(default_factory=dict)
+    # Photos to also send as files, mapped to the file name to show. Telegram
+    # re-encodes every photo and shrinks it to 2560 px on the long side, while
+    # a file arrives byte for byte — the only way a full-resolution original
+    # (TikTok photo posts are often 2160×3840) reaches the chat intact.
+    original_files: dict[Path, str] = field(default_factory=dict)
 
 
 def _merge_dict(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
@@ -584,83 +620,46 @@ async def _tikwm_download(
 
 
 async def _resolve_tiktok_url(url: str) -> str:
-    """Share links (vm./vt.tiktok.com/…, tiktok.com/t/…) carry no video id;
-    follow their redirect to the canonical /@user/video/<id> URL."""
-    if _TT_VIDEO_ID_RE.search(url):
-        return url
-    try:
-        async with _get_http_session().get(url, timeout=_API_TIMEOUT) as resp:
-            return str(resp.url)
-    except Exception as e:
-        logger.info("tiktok share link resolve error: %s", e)
-        return url
+    """Share links (vm./vt.tiktok.com/…, tiktok.com/t/…) carry no post id;
+    follow their redirect to the canonical /@user/video|photo/<id> URL.
 
-
-def _tiktok_play_urls(video_info: dict[str, Any]) -> list[str]:
-    """Play URLs best-first: H.264 before H.265 (iOS needs H.264), higher
-    bitrate first, then the bare url_list some posts carry instead of profiles."""
-    profiles = sorted(
-        (p for p in video_info.get("profiles") or [] if isinstance(p, dict)),
-        key=lambda p: (p.get("codec_type") != "h264", -(p.get("bitrate") or 0)),
-    )
-    urls = [u for p in profiles for u in (p.get("play_addr") or {}).get("url_list") or []]
-    urls += video_info.get("url_list") or []
-    return list(dict.fromkeys(u for u in urls if isinstance(u, str)))
-
-
-async def _tiktok_player_download(
-    url: str, out_dir: Path, out_stem: str
-) -> tuple[list[Path], str | None, dict[Path, str]]:
-    """Download a TikTok video via the API behind TikTok's own embed player.
-
-    The player is built for third-party sites, so it answers plain requests
-    without the bot challenge the main web page serves, and some of each
-    video's play URLs need no cookies or Referer.
+    Resolved once, up front, so every source and the error wording see the
+    real post — a /t/ link to a photo post must not be treated as a video.
+    HEAD as a link-preview crawler (as yt-dlp does) gets the redirect without
+    downloading the page; GET is the fallback for servers that refuse HEAD.
     """
-    m = _TT_VIDEO_ID_RE.search(await _resolve_tiktok_url(url))
-    if not m:
-        logger.info("tiktok player: no video id (photo post or unresolved link)")
-        return [], None, {}
-    try:
-        async with _get_http_session().get(
-            "https://www.tiktok.com/player/api/v1/items",
-            params={"item_ids": m.group(1)},
-            timeout=_API_TIMEOUT,
-        ) as resp:
-            if resp.status != 200:
-                logger.info("tiktok player HTTP %s", resp.status)
-                return [], None, {}
-            data = await resp.json(content_type=None)
-    except Exception as e:
-        logger.info("tiktok player error: %s", e)
-        return [], None, {}
-    items = data.get("items") or []
-    if not items:
-        logger.info(
-            "tiktok player no item status=%s msg=%s", data.get("status_code"), data.get("status_msg")
-        )
-        return [], None, {}
-    item = items[0]
-    # aweme_type 150 is a photo-mode post; its media is slides plus a
-    # soundtrack, which tikwm/yt-dlp handle.
-    if item.get("aweme_type") == 150 or item.get("image_post_info"):
-        logger.info("tiktok player: photo post, skipping")
-        return [], None, {}
-    title: str | None = item.get("desc") or None
-    play_urls = _tiktok_play_urls(item.get("video_info") or {})
-    # First pass without a Referer: a URL that works bare is one Telegram can
-    # fetch itself. Some CDN hosts (v16-webapp-prime) insist on a tiktok.com
-    # Referer, so retry with one — that file is uploaded, not sent by URL.
-    for headers in (None, {"Referer": "https://www.tiktok.com/"}):
-        for video_url in play_urls:
-            out_path = await _fetch_to_file(
-                video_url, out_dir / f"{out_stem}_1.mp4", headers=headers
-            )
-            if out_path:
-                logger.info("tiktok player ok referer=%s title=%r", bool(headers), title)
-                return [out_path], title, ({} if headers else {out_path: video_url})
-    logger.info("tiktok player: no play URL downloaded")
-    return [], None, {}
+    if tiktok_web.parse_post_url(url) or not tiktok_web.is_share_url(url):
+        return url
+    session = _get_http_session()
+    for method in ("HEAD", "GET"):
+        try:
+            async with session.request(
+                method, url, headers={"User-Agent": "facebookexternalhit/1.1"},
+                timeout=_API_TIMEOUT, allow_redirects=True,
+            ) as resp:
+                final = str(resp.url)
+        except Exception as e:
+            logger.info("tiktok share link resolve (%s) error: %s", method, e)
+            continue
+        if tiktok_web.parse_post_url(final):
+            logger.info("Resolved TikTok share link to %s", final.split("?", 1)[0])
+            return final
+    logger.info("tiktok share link did not resolve to a post: %s", url)
+    return url
+
+
+def _tiktok_result(
+    paths: list[Path], title: str | None, sources: dict[Path, str], url: str
+) -> DownloadResult:
+    """A TikTok DownloadResult; photo posts also get their originals as files."""
+    ref = tiktok_web.parse_post_url(url)
+    stem = f"tiktok_{ref.post_id}" if ref else "tiktok"
+    photos = [p for p in paths if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
+    originals = {p: f"{stem}_{i}{p.suffix.lower()}" for i, p in enumerate(photos, 1)}
+    return DownloadResult(
+        path=paths[0], paths=paths, title=title, direct_urls=[],
+        platform=Platform.TIKTOK, source_urls=sources, original_files=originals,
+    )
 
 
 def _is_ig_profile_url(url: str) -> bool:
@@ -740,25 +739,49 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
             )
         logger.info("saveinsta.to returned nothing for post %s; falling back to yt-dlp", url)
 
-    # TikTok: TikTok's own embed-player API first — no auth, no cookies, and
-    # no bot challenge (the web page yt-dlp scrapes now serves one). tikwm.com
-    # next: it covers photo-mode posts, but has sat behind a Cloudflare
-    # challenge since 2026-10 that rejects every server request. yt-dlp is
-    # the last resort (needs curl_cffi impersonation, cookies on cloud hosts).
-    # cobalt.tools was dropped from the chain: its API now requires a JWT.
+    # TikTok: TikTok's own post page first — no login, no cookies. It gives a
+    # photo post's slides as the original full-resolution uploads, and every
+    # encoding of a video. tikwm.com next: it has sat behind a Cloudflare
+    # challenge since 2026-10 that rejects server requests, but stays in case
+    # that lifts. yt-dlp is the last resort, for videos only — it has no
+    # photo-post support ("Unsupported URL"), so photo posts never reach it.
+    # Dropped: the embed-player API (now demands TikTok's request signing and
+    # answers "embed request rejected") and cobalt.tools (now requires a JWT).
     if platform is Platform.TIKTOK:
-        for source, fetch in (
-            ("tiktok player", _tiktok_player_download),
-            ("tikwm", _tikwm_download),
-        ):
-            paths, title, sources = await fetch(url, out_dir, out_stem)
-            if paths:
-                logger.info("%s TikTok ok files=%d", source, len(paths))
-                return DownloadResult(
-                    path=paths[0], paths=paths, title=title, direct_urls=[],
-                    platform=platform, source_urls=sources,
+        url = await _resolve_tiktok_url(url)
+        if not tiktok_web.parse_post_url(url) and not tiktok_web.is_share_url(url):
+            # Profiles, sounds, hashtags, lives: no single post to send, and
+            # yt-dlp would try to pull a whole feed. (A share link that failed
+            # to resolve still goes through the chain — yt-dlp resolves too.)
+            raise DownloadError(
+                "That TikTok link isn't a video or photo post — profiles, sounds, and "
+                "hashtag pages can't be downloaded. Send a link to a single post.",
+                retryable=False,
+            )
+        web = await tiktok_web.download_post(url, out_dir, out_stem)
+        if web.paths:
+            logger.info("tiktok web TikTok ok files=%d", len(web.paths))
+            return _tiktok_result(web.paths, web.title, web.sources, url)
+        if web.refusal:
+            # TikTok said no to an anonymous visitor. Only yt-dlp can bring
+            # cookies, and only for videos; otherwise retrying won't change it.
+            if (
+                web.photo_post
+                or web.refusal == tiktok_web.REFUSED_UNAVAILABLE
+                or _cookiefile_for_platform(settings, platform) is None
+            ):
+                raise DownloadError(
+                    _tiktok_refusal_message(web.refusal, web.photo_post), retryable=False
                 )
-            logger.info("%s TikTok failed", source)
+            logger.info("TikTok refused anonymously (%s); trying yt-dlp with cookies", web.refusal)
+        else:
+            paths, title, sources = await _tikwm_download(url, out_dir, out_stem)
+            if paths:
+                logger.info("tikwm TikTok ok files=%d", len(paths))
+                return _tiktok_result(paths, title, sources, url)
+            logger.info("tikwm TikTok failed")
+            if web.photo_post:
+                raise DownloadError(_TT_PHOTO_FAILED, retryable=True)
         logger.info("Falling back to yt-dlp for TikTok")
 
     # Twitter: fxtwitter first — instant on cloud IPs, no auth needed, and it
@@ -782,8 +805,9 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
     opts_variants = (
         _twitter_ydl_opts_variants(ydl_opts) if platform is Platform.TWITTER else [("default", ydl_opts)]
     )
-    # Twitter: fxtwitter already failed so skip retries — yt-dlp is a last resort.
-    attempts = 1 if platform in (Platform.INSTAGRAM, Platform.TWITTER) else 2
+    # Instagram/Twitter/TikTok: a dedicated source already failed, so yt-dlp is
+    # the last resort — one attempt; the handler's own retries cover blips.
+    attempts = 1 if platform in (Platform.INSTAGRAM, Platform.TWITTER, Platform.TIKTOK) else 2
     last_err: Exception | None = None
     for strategy_name, opt_variant in opts_variants:
         if platform is Platform.TWITTER:
@@ -795,11 +819,13 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
                     break
                 except yt_dlp.utils.DownloadError as e:
                     last_err = e
-                    if attempt < attempts - 1:
+                    # No extractor for this URL: a retry gets the same answer.
+                    if attempt < attempts - 1 and "unsupported url" not in str(e).lower():
                         logger.warning("Download retry after error: %s", e)
                         await asyncio.sleep(2)
                         continue
                     logger.info("Download failed for candidate url=%s err=%s", candidate, e)
+                    break
                 except Exception as e:
                     last_err = e
                     if attempt < attempts - 1:

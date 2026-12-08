@@ -29,7 +29,7 @@ _MAX_ENTRIES = 512
 class CachedItem:
     """One piece of media Telegram already stores for this bot."""
 
-    kind: str  # "video" or "photo"
+    kind: str  # "video", "photo", or "document" (a full-resolution original)
     file_id: str
 
 

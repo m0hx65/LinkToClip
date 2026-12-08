@@ -7,10 +7,11 @@ from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     FSInputFile,
+    InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
     Message,
@@ -128,8 +129,8 @@ async def _safe_unlink(path: Path | None) -> None:
 @router.message(CommandStart())
 async def cmd_start(message: Message) -> None:
     await message.answer(
-        "Send a link from <b>Instagram</b> (reel/post/carousel/story/highlight), <b>TikTok</b>, "
-        "<b>X/Twitter</b>, or <b>YouTube</b>.\n"
+        "Send a link from <b>Instagram</b> (reel/post/carousel/story/highlight), <b>TikTok</b> "
+        "(video/photo post), <b>X/Twitter</b>, or <b>YouTube</b>.\n"
         "I'll download and send the video or photos here."
     )
 
@@ -207,45 +208,64 @@ def _remember(sent: list[CachedItem], posted: Message | list[Message] | None) ->
             sent.append(CachedItem(kind="video", file_id=m.video.file_id))
         elif m.photo:
             sent.append(CachedItem(kind="photo", file_id=m.photo[-1].file_id))
+        elif m.document:
+            sent.append(CachedItem(kind="document", file_id=m.document.file_id))
+
+
+def _cached_media(item: CachedItem, caption: str | None) -> InputMediaPhoto | InputMediaVideo | InputMediaDocument:
+    if item.kind == "video":
+        return InputMediaVideo(media=item.file_id, caption=caption, parse_mode=None)
+    if item.kind == "document":
+        return InputMediaDocument(media=item.file_id, caption=caption, parse_mode=None)
+    return InputMediaPhoto(media=item.file_id, caption=caption, parse_mode=None)
+
+
+async def _send_cached_group(message: Message, items: list[CachedItem], caption: str | None) -> None:
+    if len(items) > 1:
+        await message.answer_media_group(
+            [_cached_media(item, caption if j == 0 else None) for j, item in enumerate(items)],
+            reply_parameters=_reply_to(message),
+        )
+        return
+    item = items[0]
+    if item.kind == "video":
+        await message.answer_video(
+            item.file_id, caption=caption, supports_streaming=True,
+            parse_mode=None, reply_parameters=_reply_to(message),
+        )
+    elif item.kind == "document":
+        await message.answer_document(
+            item.file_id, caption=caption, parse_mode=None, reply_parameters=_reply_to(message),
+        )
+    else:
+        await message.answer_photo(
+            item.file_id, caption=caption, parse_mode=None, reply_parameters=_reply_to(message),
+        )
 
 
 async def _send_cached(message: Message, cached: CachedMedia) -> bool:
-    """Resend media Telegram already holds. No download, no upload, no size cap."""
-    try:
-        if len(cached.items) == 1:
-            item = cached.items[0]
-            if item.kind == "video":
-                await message.answer_video(
-                    item.file_id,
-                    caption=cached.caption,
-                    supports_streaming=True,
-                    parse_mode=None,
-                    reply_parameters=_reply_to(message),
-                )
-            else:
-                await message.answer_photo(
-                    item.file_id,
-                    caption=cached.caption,
-                    parse_mode=None,
-                    reply_parameters=_reply_to(message),
-                )
-        else:
-            await message.answer_media_group(
-                [
-                    (InputMediaVideo if item.kind == "video" else InputMediaPhoto)(
-                        media=item.file_id,
-                        caption=(cached.caption if j == 0 else None),
-                        parse_mode=None,
-                    )
-                    for j, item in enumerate(cached.items)
-                ],
-                reply_parameters=_reply_to(message),
-            )
-        logger.info("Sent from cache: %d file(s), nothing downloaded or uploaded", len(cached.items))
-        return True
-    except TelegramBadRequest as e:
-        logger.info("Cached file_id rejected (%s) — falling back to a fresh download", e)
-        return False
+    """Resend media Telegram already holds. No download, no upload, no size cap.
+
+    An album holds at most 10 items and can't mix files with photos/videos, so
+    this replays the way the media first went out: photos/videos in albums of
+    up to 10, then the full-resolution files in albums of their own.
+    """
+    visual = [i for i in cached.items if i.kind != "document"]
+    files = [i for i in cached.items if i.kind == "document"]
+    groups = [g[n:n + 10] for g in (visual, files) for n in range(0, len(g), 10)]
+    for idx, group in enumerate(groups):
+        try:
+            await _send_cached_group(message, group, cached.caption if idx == 0 else None)
+        except TelegramBadRequest as e:
+            if idx == 0:
+                logger.info("Cached file_id rejected (%s) — falling back to a fresh download", e)
+                return False
+            # Part of the set is already in the chat; a fresh download would
+            # post it twice, so stop with what was delivered.
+            logger.warning("Cached replay stopped after %d of %d albums: %s", idx, len(groups), e)
+            return True
+    logger.info("Sent from cache: %d file(s), nothing downloaded or uploaded", len(cached.items))
+    return True
 
 
 async def _send_video_by_url(
@@ -486,6 +506,44 @@ async def _download_and_send(
                 caption_used = True
                 sent_anything = True
 
+        # --- Full-resolution originals as files (TikTok photo posts) ---
+        # Telegram re-encodes photos and caps them at 2560 px; a file arrives
+        # byte for byte. Files can't share an album with photos, so they follow
+        # as their own album. Telegram only fetches PDF/ZIP/GIF documents by
+        # URL, so these are always uploaded. They're the extra: if they fail,
+        # the photos already in the chat stand and the user is told.
+        partial_note: str | None = None
+        originals = [p for p in photo_paths if p in result.original_files]
+        if originals:
+            await message.bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
+            try:
+                for chunk_start in range(0, len(originals), 10):
+                    files = [
+                        FSInputFile(p, filename=result.original_files[p])
+                        for p in originals[chunk_start:chunk_start + 10]
+                    ]
+                    if len(files) == 1:
+                        posted = await message.answer_document(
+                            files[0],
+                            disable_content_type_detection=True,
+                            reply_parameters=_reply_to(message),
+                        )
+                    else:
+                        posted = await message.answer_media_group(
+                            [
+                                InputMediaDocument(media=f, disable_content_type_detection=True)
+                                for f in files
+                            ],
+                            reply_parameters=_reply_to(message),
+                        )
+                    _remember(sent_media, posted)
+                    sent_anything = True
+                logger.info("Uploaded %d full-resolution original(s) as files", len(originals))
+            except TelegramAPIError as e:
+                logger.warning("Full-resolution files failed to send: %s", e)
+                cacheable = False  # a replay would be missing the files
+                partial_note = "Sent the photos, but the full-resolution files failed to upload."
+
         # --- Send videos ---
         for send_path, part_label, via_mtproto in send_items:
             await message.bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_VIDEO)
@@ -561,7 +619,7 @@ async def _download_and_send(
         if sent_anything:
             if cacheable and sent_media:
                 file_cache.put(cache_key, sent_media, caption or None)
-            return None
+            return partial_note
         direct_urls = await get_direct_urls(url, settings)
         lines = ["Could not send the file (splitting failed). Download links:"]
         for u in direct_urls[:5]:
