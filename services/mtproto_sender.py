@@ -181,6 +181,9 @@ async def send_large_video(
             peer,
             str(path),
             caption=caption or None,
+            # The caption is HTML, as on every Bot API send. Without this,
+            # Telethon would read it as its default Markdown.
+            parse_mode="html",
             attributes=[
                 DocumentAttributeVideo(
                     duration=duration,

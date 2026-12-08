@@ -121,6 +121,15 @@ class TikTokPost:
         return desc.strip() or None
 
     @property
+    def author(self) -> str | None:
+        """The poster's username (uniqueId) — what TikTok shows as @username."""
+        author = self.item.get("author")
+        name = author.get("uniqueId") if isinstance(author, dict) else author
+        if not isinstance(name, str):
+            return None
+        return name.strip() or None
+
+    @property
     def is_photo_post(self) -> bool:
         return bool(self.image_url_lists())
 
@@ -397,6 +406,7 @@ async def close_client() -> None:
 class WebResult:
     paths: list[Path] = field(default_factory=list)
     title: str | None = None
+    author: str | None = None  # the poster's username, without the "@"
     # Downloaded path → the public URL it came from (photos only; video URLs
     # need this session's cookies, so Telegram couldn't fetch them).
     sources: dict[Path, str] = field(default_factory=dict)
@@ -441,6 +451,7 @@ async def download_post(url: str, out_dir: Path, out_stem: str) -> WebResult:
         return WebResult(
             paths=[p for p, _ in done],
             title=post.title if done else None,
+            author=post.author,
             sources={p: u for p, u in done},
             post_id=ref.post_id,
             photo_post=True,
@@ -451,4 +462,4 @@ async def download_post(url: str, out_dir: Path, out_stem: str) -> WebResult:
         logger.info("tiktok web: no play URL of post %s downloaded", ref.post_id)
         return WebResult(post_id=ref.post_id)
     logger.info("tiktok web: video %s downloaded", ref.post_id)
-    return WebResult(paths=[got[0]], title=post.title, post_id=ref.post_id)
+    return WebResult(paths=[got[0]], title=post.title, author=post.author, post_id=ref.post_id)

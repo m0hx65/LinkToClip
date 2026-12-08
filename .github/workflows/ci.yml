@@ -36,8 +36,9 @@ jobs:
           python -c "
           import bot.main, bot.handlers.download, bot.health_server, bot.middlewares
           import services.downloader, services.compressor, services.ig_stories, services.tiktok_web
+          import services.ig_meta
           import platforms.detector, platforms.instagram, platforms.tiktok, platforms.twitter, platforms.youtube
-          import utils.config, utils.logging_setup, utils.messaging, utils.urltools
+          import utils.config, utils.logging_setup, utils.messaging, utils.urltools, utils.captions
           print('all modules import cleanly')
           "
 

@@ -5,9 +5,11 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+from urllib.parse import unquote
 
 import aiohttp
 import yt_dlp
@@ -17,11 +19,13 @@ from platforms import instagram as ig_mod
 from platforms import tiktok as tt_mod
 from platforms import twitter as tw_mod
 from platforms import youtube as yt_mod
-from services import ig_stories, tiktok_web
+from services import ig_meta, ig_stories, tiktok_web
+from utils.captions import PostMeta, account
 from utils.config import Settings
 from utils.urltools import normalize_http_url
 
 logger = logging.getLogger(__name__)
+_T = TypeVar("_T")
 _IG_STORY_RE = re.compile(r"instagram\.com/stories/", re.I)
 # Matches a bare profile URL — instagram.com/username or instagram.com/username?igsh=...
 # Used to give a clear "not downloadable" error before wasting a download attempt.
@@ -31,6 +35,7 @@ _TW_STATUS_RE = re.compile(
     r"^(?:https?://)?(?:www\.)?(?:x\.com|twitter\.com)/(?:i/(?:web/)?status|(?P<user>[^/?#]+)/status)/(?P<id>\d+)(?:[/?#].*)?$",
     re.I,
 )
+_TCO_TAIL_RE = re.compile(r"\s*https://t\.co/\w+\s*$")
 
 _IG_HELP_NO_COOKIES = (
     "Public reels often fail from cloud/datacenter IPs until Instagram sees a real browser session. "
@@ -323,9 +328,10 @@ def _map_download_failure(platform: Platform, err: Exception, settings: Settings
 class DownloadResult:
     path: Path | None
     paths: list[Path]
-    title: str | None
     direct_urls: list[str]
     platform: Platform
+    # The post's text and the account that posted it, for the caption.
+    meta: PostMeta = field(default_factory=PostMeta)
     # Maps a downloaded file to the public URL it came from, when that URL is
     # one Telegram's own servers can fetch. The handler offers it to Telegram
     # instead of uploading the bytes, which costs the host no outbound
@@ -465,9 +471,53 @@ def _extract_direct_urls(url: str, settings: Settings) -> list[str]:
     return urls[:5]
 
 
-def _download_sync(url: str, ydl_opts: dict[str, Any]) -> tuple[list[Path], str | None]:
+def _ytdlp_meta(info: dict[str, Any], platform: Platform) -> PostMeta:
+    """Caption text and account from a yt-dlp info dict.
+
+    Every extractor files these differently. The username is `channel` on
+    Instagram, `uploader` on TikTok and `uploader_id` on X. A YouTube video's
+    caption is its title (the description is a wall of links), and its
+    account is the "@handle" in `uploader_id` — or, failing a handle, the
+    channel's name. Elsewhere `title` is filler ("Video by …", a cut-down
+    copy of the text), so only `description` counts as the post's text.
+    """
+    entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+
+    def pick(*keys: str) -> str | None:
+        for source in (info, *entries):
+            for key in keys:
+                value = source.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+        return None
+
+    if platform is Platform.YOUTUBE:
+        handle = unquote(pick("uploader_id") or "")
+        if handle.startswith("@") and (found := account(platform, handle)).author:
+            meta = found
+        else:
+            meta = PostMeta(author=pick("channel", "uploader"), author_url=pick("channel_url", "uploader_url"))
+        return PostMeta(text=pick("title")).or_else(meta)
+    user_key = {
+        Platform.INSTAGRAM: "channel",
+        Platform.TIKTOK: "uploader",
+        Platform.TWITTER: "uploader_id",
+    }.get(platform)
+    if user_key is None:
+        return PostMeta(text=pick("title"), author=pick("uploader"), author_url=pick("uploader_url"))
+    text = pick("description")
+    if text and platform is Platform.TWITTER:
+        # A tweet's text ends in the t.co link to its own media; fxtwitter
+        # drops it, so drop it here too.
+        text = _TCO_TAIL_RE.sub("", text) or None
+    return PostMeta(text=text).or_else(account(platform, pick(user_key)))
+
+
+def _download_sync(
+    url: str, ydl_opts: dict[str, Any], platform: Platform
+) -> tuple[list[Path], PostMeta]:
     found_paths: list[Path] = []
-    title: str | None = None
+    meta = PostMeta()
 
     def add_path(p: Path | None) -> None:
         if not p:
@@ -489,7 +539,7 @@ def _download_sync(url: str, ydl_opts: dict[str, Any]) -> tuple[list[Path], str 
     with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=True)
         if info:
-            title = info.get("title") or info.get("id")
+            meta = _ytdlp_meta(info, platform)
             items = [info]
             if info.get("entries"):
                 items = [e for e in info["entries"] if isinstance(e, dict)]
@@ -505,17 +555,17 @@ def _download_sync(url: str, ydl_opts: dict[str, Any]) -> tuple[list[Path], str 
                         add_path(Path(p))
 
     existing_paths = [p for p in found_paths if p.is_file()]
-    return existing_paths, title
+    return existing_paths, meta
 
 
 async def _fxtwitter_fallback(
     url: str, out_dir: Path, out_stem: str
-) -> tuple[list[Path], str | None, dict[Path, str]]:
+) -> tuple[list[Path], PostMeta, dict[Path, str]]:
     """Download all tweet media (videos, photos, GIFs) via the fxtwitter API —
     works from datacenter IPs without auth. Mixed-media tweets are supported."""
     m = _TW_STATUS_RE.match(url.strip())
     if not m:
-        return [], None, {}
+        return [], PostMeta(), {}
     tweet_id = m.group("id")
     user = m.group("user") or "i"
     api_url = f"https://api.fxtwitter.com/{user}/status/{tweet_id}"
@@ -524,13 +574,19 @@ async def _fxtwitter_fallback(
         async with session.get(api_url, timeout=_API_TIMEOUT) as resp:
             if resp.status != 200:
                 logger.info("fxtwitter API %s for tweet %s", resp.status, tweet_id)
-                return [], None, {}
+                return [], PostMeta(), {}
             data = await resp.json()
     except Exception as e:
         logger.info("fxtwitter fallback error: %s", e)
-        return [], None, {}
+        return [], PostMeta(), {}
     tw = data.get("tweet") or {}
-    title: str | None = tw.get("text") or None
+    author = tw.get("author") if isinstance(tw.get("author"), dict) else {}
+    text = tw.get("text") if isinstance(tw.get("text"), str) else None
+    meta = (
+        PostMeta(text=text or None)
+        .or_else(account(Platform.TWITTER, author.get("screen_name")))
+        .or_else(_account_in_link(url, Platform.TWITTER))
+    )
     media = tw.get("media") or {}
     # `all` preserves the tweet's media order for mixed photo/video posts;
     # fall back to the separate lists if it's missing.
@@ -551,7 +607,7 @@ async def _fxtwitter_fallback(
     # video.twimg.com / pbs.twimg.com are public, unauthenticated CDNs, so
     # Telegram can pull these itself.
     sources = {p: u for p, u in zip(results, media_urls, strict=True) if p}
-    return [p for p in results if p], title, sources
+    return [p for p in results if p], meta, sources
 
 
 def _tikwm_abs(u: str) -> str:
@@ -561,7 +617,7 @@ def _tikwm_abs(u: str) -> str:
 
 async def _tikwm_download(
     url: str, out_dir: Path, out_stem: str
-) -> tuple[list[Path], str | None, dict[Path, str]]:
+) -> tuple[list[Path], PostMeta, dict[Path, str]]:
     """Download TikTok via tikwm.com API — no auth, no cookies, works from datacenter IPs."""
     try:
         session = _get_http_session()
@@ -572,16 +628,18 @@ async def _tikwm_download(
         ) as resp:
             if resp.status != 200:
                 logger.info("tikwm HTTP %s", resp.status)
-                return [], None, {}
+                return [], PostMeta(), {}
             data = await resp.json(content_type=None)
     except Exception as e:
         logger.info("tikwm error: %s", e)
-        return [], None, {}
+        return [], PostMeta(), {}
     if data.get("code") != 0:
         logger.info("tikwm error code=%s msg=%s", data.get("code"), data.get("msg"))
-        return [], None, {}
+        return [], PostMeta(), {}
     item = data.get("data") or {}
     title: str | None = item.get("title") or None
+    author = item.get("author") if isinstance(item.get("author"), dict) else {}
+    meta = PostMeta(text=title).or_else(account(Platform.TIKTOK, author.get("unique_id")))
     headers = {"Referer": "https://www.tikwm.com/"}
 
     # Photo-mode posts carry the slides in `images`; their play/hdplay URLs
@@ -599,13 +657,13 @@ async def _tikwm_download(
         sources = {p: u for p, u in zip(results, abs_images, strict=True) if p}
         if paths:
             logger.info("tikwm ok photos=%d title=%r", len(paths), title)
-        return paths, title if paths else None, sources
+        return paths, meta if paths else PostMeta(), sources
 
     # Prefer HD play URL, fall back to standard play URL
     video_url: str | None = item.get("hdplay") or item.get("play") or None
     if not video_url:
         logger.info("tikwm no video URL in response")
-        return [], None, {}
+        return [], PostMeta(), {}
     abs_video_url = _tikwm_abs(video_url)
     out_path = await _fetch_to_file(
         abs_video_url,
@@ -616,8 +674,8 @@ async def _tikwm_download(
         logger.info("tikwm ok title=%r", title)
         # tikwm's proxy 302s to the TikTok CDN and needs no Referer, so
         # Telegram can fetch this URL itself.
-        return [out_path], title, {out_path: abs_video_url}
-    return [], None, {}
+        return [out_path], meta, {out_path: abs_video_url}
+    return [], PostMeta(), {}
 
 
 async def _resolve_tiktok_url(url: str) -> str:
@@ -649,8 +707,23 @@ async def _resolve_tiktok_url(url: str) -> str:
     return url
 
 
+def _account_in_link(url: str, platform: Platform) -> PostMeta:
+    """The poster the link itself names — tiktok.com/@user/video/…,
+    x.com/user/status/…, instagram.com/stories/user/… — for when a source
+    hands back media without saying whose it is."""
+    if platform is Platform.TIKTOK:
+        ref = tiktok_web.parse_post_url(url)
+        return account(platform, ref.user if ref else None)
+    if platform is Platform.TWITTER:
+        m = _TW_STATUS_RE.match(url.strip())
+        return account(platform, m.group("user") if m else None)
+    if platform is Platform.INSTAGRAM:
+        return account(platform, ig_stories.story_owner(url))
+    return PostMeta()
+
+
 def _tiktok_result(
-    paths: list[Path], title: str | None, sources: dict[Path, str], url: str
+    paths: list[Path], meta: PostMeta, sources: dict[Path, str], url: str
 ) -> DownloadResult:
     """A TikTok DownloadResult; photo-post slides are marked to go out as files."""
     ref = tiktok_web.parse_post_url(url)
@@ -658,9 +731,34 @@ def _tiktok_result(
     photos = [p for p in paths if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]
     originals = {p: f"{stem}_{i}{p.suffix.lower()}" for i, p in enumerate(photos, 1)}
     return DownloadResult(
-        path=paths[0], paths=paths, title=title, direct_urls=[],
-        platform=Platform.TIKTOK, source_urls=sources, original_files=originals,
+        path=paths[0], paths=paths, direct_urls=[], platform=Platform.TIKTOK,
+        meta=meta.or_else(_account_in_link(url, Platform.TIKTOK)),
+        source_urls=sources, original_files=originals,
     )
+
+
+# How long a finished download waits for its caption lookup before going out
+# without it.
+_META_GRACE = 5.0
+
+
+async def _with_meta(
+    media: Awaitable[_T], lookup: Coroutine[Any, Any, PostMeta]
+) -> tuple[_T, PostMeta]:
+    """Run a download and its caption lookup side by side. The lookup has
+    until the download is done plus _META_GRACE seconds; a slow or failed
+    lookup costs the caption, never the download."""
+    task = asyncio.create_task(lookup)
+    try:
+        got = await media
+    except BaseException:
+        task.cancel()
+        raise
+    try:
+        return got, await asyncio.wait_for(task, timeout=_META_GRACE)
+    except Exception as e:
+        logger.info("Caption lookup gave up: %r", e)
+        return got, PostMeta()
 
 
 def _is_ig_profile_url(url: str) -> bool:
@@ -697,18 +795,25 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
     logger.info("Downloading url=%s platform=%s", url, platform.value)
 
     paths: list[Path] = []
-    title: str | None = None
+    meta = PostMeta()
+    # What a dedicated source learned about the post before it fell through
+    # to yt-dlp, to fill in whatever yt-dlp doesn't say.
+    known = PostMeta()
 
     # Instagram stories & highlights: saveinsta.to first — anonymous, no cookies
     # needed for public accounts (Instagram's own endpoints return login_required
     # for story media). Falls back to yt-dlp, which for stories needs cookies.
+    # saveinsta gives no caption or account, so ig_meta looks those up meanwhile.
     if platform is Platform.INSTAGRAM and _IG_STORY_RE.search(url):
-        paths, title, sources = await ig_stories.download_story_media(url, out_dir, out_stem)
+        (paths, _, sources), known = await _with_meta(
+            ig_stories.download_story_media(url, out_dir, out_stem),
+            ig_meta.fetch_story_meta(url),
+        )
         if paths:
             logger.info("saveinsta.to ok files=%d", len(paths))
             return DownloadResult(
-                path=paths[0], paths=paths, title=title, direct_urls=[],
-                platform=platform, source_urls=sources,
+                path=paths[0], paths=paths, direct_urls=[],
+                platform=platform, meta=known, source_urls=sources,
             )
         logger.info("saveinsta.to returned nothing for %s", url)
         # Without cookies, yt-dlp cannot download stories (login_required) —
@@ -731,12 +836,15 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
     # from datacenter IPs where Instagram blocks cookieless yt-dlp requests.
     # Falls back to yt-dlp, which succeeds with COOKIES_FILE or friendly IPs.
     if platform is Platform.INSTAGRAM and not _IG_STORY_RE.search(url):
-        paths, title, sources = await ig_stories.download_post_media(url, out_dir, out_stem)
+        (paths, _, sources), known = await _with_meta(
+            ig_stories.download_post_media(url, out_dir, out_stem),
+            ig_meta.fetch_post_meta(url),
+        )
         if paths:
             logger.info("saveinsta.to post ok files=%d", len(paths))
             return DownloadResult(
-                path=paths[0], paths=paths, title=title, direct_urls=[],
-                platform=platform, source_urls=sources,
+                path=paths[0], paths=paths, direct_urls=[],
+                platform=platform, meta=known, source_urls=sources,
             )
         logger.info("saveinsta.to returned nothing for post %s; falling back to yt-dlp", url)
 
@@ -762,7 +870,8 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
         web = await tiktok_web.download_post(url, out_dir, out_stem)
         if web.paths:
             logger.info("tiktok web TikTok ok files=%d", len(web.paths))
-            return _tiktok_result(web.paths, web.title, web.sources, url)
+            web_meta = PostMeta(text=web.title).or_else(account(platform, web.author))
+            return _tiktok_result(web.paths, web_meta, web.sources, url)
         if web.refusal:
             # TikTok said no to an anonymous visitor. Only yt-dlp can bring
             # cookies, and only for videos; otherwise retrying won't change it.
@@ -776,10 +885,10 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
                 )
             logger.info("TikTok refused anonymously (%s); trying yt-dlp with cookies", web.refusal)
         else:
-            paths, title, sources = await _tikwm_download(url, out_dir, out_stem)
+            paths, meta, sources = await _tikwm_download(url, out_dir, out_stem)
             if paths:
                 logger.info("tikwm TikTok ok files=%d", len(paths))
-                return _tiktok_result(paths, title, sources, url)
+                return _tiktok_result(paths, meta, sources, url)
             logger.info("tikwm TikTok failed")
             if web.photo_post:
                 raise DownloadError(_TT_PHOTO_FAILED, retryable=True)
@@ -789,12 +898,12 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
     # returns every attachment (photos, videos, GIFs) of mixed-media tweets.
     # Fall through to yt-dlp only if fxtwitter has nothing (private/deleted tweet).
     if platform is Platform.TWITTER:
-        paths, title, sources = await _fxtwitter_fallback(url, out_dir, out_stem)
+        paths, meta, sources = await _fxtwitter_fallback(url, out_dir, out_stem)
         if paths:
             logger.info("fxtwitter ok files=%s", len(paths))
             return DownloadResult(
-                path=paths[0], paths=paths, title=title, direct_urls=[],
-                platform=platform, source_urls=sources,
+                path=paths[0], paths=paths, direct_urls=[],
+                platform=platform, meta=meta, source_urls=sources,
             )
         logger.info("fxtwitter no media; falling back to yt-dlp")
 
@@ -816,7 +925,9 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
         for candidate in candidate_urls:
             for attempt in range(attempts):
                 try:
-                    paths, title = await asyncio.to_thread(_download_sync, candidate, opt_variant)
+                    paths, meta = await asyncio.to_thread(
+                        _download_sync, candidate, opt_variant, platform
+                    )
                     break
                 except yt_dlp.utils.DownloadError as e:
                     last_err = e
@@ -842,9 +953,10 @@ async def download_media(url: str, settings: Settings) -> DownloadResult:
     if not paths:
         if last_err is not None:
             _map_download_failure(platform, last_err, settings, url)
-        return DownloadResult(path=None, paths=[], title=title, direct_urls=[], platform=platform)
+        return DownloadResult(path=None, paths=[], direct_urls=[], platform=platform)
 
-    return DownloadResult(path=paths[0], paths=paths, title=title, direct_urls=[], platform=platform)
+    meta = meta.or_else(known).or_else(_account_in_link(url, platform))
+    return DownloadResult(path=paths[0], paths=paths, direct_urls=[], platform=platform, meta=meta)
 
 
 async def get_direct_urls(url: str, settings: Settings) -> list[str]:

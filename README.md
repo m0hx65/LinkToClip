@@ -23,6 +23,7 @@ A Telegram bot that downloads videos and photos from Instagram, TikTok, X (Twitt
 - **X / Twitter** — grabs **every attachment in a tweet**: photos, videos, GIFs, and mixed photo+video posts; fast path through the fxtwitter API
 - **Multiple links per message** — paste up to 10 links in one message; each is downloaded and sent in order, and one bad link doesn't stop the rest
 - **YouTube** — picks the highest-resolution H.264 stream so videos play everywhere, including iOS
+- **Who posted it, and what they wrote** — every download is captioned with the poster's **@username**, linked to their profile on that platform, above the post's own text (the caption, the tweet, or a YouTube video's title). Long captions are trimmed to fit Telegram's 1024-character limit
 - **Big files sent whole** — with Telegram API credentials set (`API_ID`/`API_HASH`), videos over the Bot API's ~50 MB cap are uploaded over **MTProto up to ~2 GB**, exactly as downloaded — no compression, no re-encoding, no splitting. Without credentials, the bot falls back to optional ffmpeg compression and automatic splitting into parts
 - **Resilient by design** — every platform has a chain of independent download sources; if one service is down, the next takes over automatically
 - **Built for small hosts** — bounded concurrency, streaming downloads, and stale-file cleanup keep memory and disk usage flat on free-tier instances
@@ -143,7 +144,7 @@ Same recipe: provide `BOT_TOKEN`, prefer the Docker image (ffmpeg included), and
 
 - **Memory** — downloads stream to disk in 1 MB chunks and yt-dlp fetches at most 4 fragments at a time. On free/small tiers keep `MAX_CONCURRENT_DOWNLOADS=1` and `ENABLE_COMPRESSION=false`.
 - **Disk** — partial files from failed downloads are swept automatically after 2 hours; no cron needed.
-- **Instagram** — all content types route through the anonymous saveinsta.to downloader first, so public posts/reels/stories work from datacenter IPs without cookies. `COOKIES_FILE` only matters for private-account content via the yt-dlp fallback.
+- **Instagram** — all content types route through the anonymous saveinsta.to downloader first, so public posts/reels/stories work from datacenter IPs without cookies. `COOKIES_FILE` only matters for private-account content via the yt-dlp fallback. saveinsta returns media only, so the caption and @username come from Instagram's public oEmbed endpoint (falling back to the post's link-preview page), looked up while the media downloads; if Instagram refuses both, the media still goes out, just without a caption (`instagram meta:` lines in the log say why).
 - **TikTok** — media comes from the JSON TikTok embeds in each post page, fetched with a Chrome-impersonating client (`curl_cffi`); the proof-of-work page TikTok sometimes shows cloud IPs is solved automatically. Photo-post slides go out as files to keep full resolution, and Telegram won't fetch image files by URL, so they're uploaded — costing their size in egress, typically 0.3–3 MB per slide. Video URLs are tied to the page's cookies, so videos are uploaded too.
 - **yt-dlp** — platforms change constantly; if extractions start failing, upgrade `yt-dlp` first (`pip install -U yt-dlp`).
 

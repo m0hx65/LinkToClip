@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from aiogram import F, Router
-from aiogram.enums import ChatAction
+from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
@@ -23,11 +23,16 @@ from services.compressor import compress_video, split_video
 from services.downloader import DownloadError, download_media, get_direct_urls
 from services.file_cache import CachedItem, CachedMedia
 from services.mtproto_sender import send_large_video
+from utils.captions import build_caption
 from utils.config import Settings
 from utils.messaging import edit_or_replace_status
 from utils.urltools import canonical_media_key, normalize_http_url
 
 logger = logging.getLogger(__name__)
+
+# Captions are HTML (utils.captions builds them) so the poster's name can link
+# to their profile. Set on every send that carries one, cached replays too.
+_CAPTION_MODE = ParseMode.HTML
 
 router = Router(name="download")
 _DOWNLOAD_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
@@ -214,10 +219,10 @@ def _remember(sent: list[CachedItem], posted: Message | list[Message] | None) ->
 
 def _cached_media(item: CachedItem, caption: str | None) -> InputMediaPhoto | InputMediaVideo | InputMediaDocument:
     if item.kind == "video":
-        return InputMediaVideo(media=item.file_id, caption=caption, parse_mode=None)
+        return InputMediaVideo(media=item.file_id, caption=caption, parse_mode=_CAPTION_MODE)
     if item.kind == "document":
-        return InputMediaDocument(media=item.file_id, caption=caption, parse_mode=None)
-    return InputMediaPhoto(media=item.file_id, caption=caption, parse_mode=None)
+        return InputMediaDocument(media=item.file_id, caption=caption, parse_mode=_CAPTION_MODE)
+    return InputMediaPhoto(media=item.file_id, caption=caption, parse_mode=_CAPTION_MODE)
 
 
 async def _send_cached_group(message: Message, items: list[CachedItem], caption: str | None) -> None:
@@ -234,15 +239,15 @@ async def _send_cached_group(message: Message, items: list[CachedItem], caption:
     if item.kind == "video":
         await message.answer_video(
             item.file_id, caption=caption, supports_streaming=True,
-            parse_mode=None, reply_parameters=_reply_to(message),
+            parse_mode=_CAPTION_MODE, reply_parameters=_reply_to(message),
         )
     elif item.kind == "document":
         await message.answer_document(
-            item.file_id, caption=caption, parse_mode=None, reply_parameters=_reply_to(message),
+            item.file_id, caption=caption, parse_mode=_CAPTION_MODE, reply_parameters=_reply_to(message),
         )
     else:
         await message.answer_photo(
-            item.file_id, caption=caption, parse_mode=None, reply_parameters=_reply_to(message),
+            item.file_id, caption=caption, parse_mode=_CAPTION_MODE, reply_parameters=_reply_to(message),
         )
 
 
@@ -280,7 +285,7 @@ async def _send_video_by_url(
             url,
             caption=caption,
             supports_streaming=True,
-            parse_mode=None,
+            parse_mode=_CAPTION_MODE,
             reply_parameters=_reply_to(message),
         )
         logger.info("Sent by URL, no upload: %s", url[:100])
@@ -297,7 +302,7 @@ async def _send_photo_by_url(
         posted = await message.answer_photo(
             url,
             caption=caption,
-            parse_mode=None,
+            parse_mode=_CAPTION_MODE,
             reply_parameters=_reply_to(message),
         )
         logger.info("Sent by URL, no upload: %s", url[:100])
@@ -316,7 +321,7 @@ async def _send_album_by_url(
                 InputMediaPhoto(
                     media=u,
                     caption=(caption if j == 0 else None),
-                    parse_mode=None,
+                    parse_mode=_CAPTION_MODE,
                 )
                 for j, u in enumerate(urls)
             ],
@@ -400,7 +405,10 @@ async def _download_and_send(
                     lines.append("(No direct URL available.)")
                 return "\n".join(lines)
 
-            logger.info("Download ok files=%s title=%s", len(work_paths), result.title)
+            logger.info(
+                "Download ok files=%s author=%s text=%.80r",
+                len(work_paths), result.meta.author, result.meta.text,
+            )
 
             photo_paths = [p for p in work_paths if _is_image(p)]
             video_paths = [p for p in work_paths if not _is_image(p)]
@@ -463,7 +471,8 @@ async def _download_and_send(
                     else:
                         logger.warning("Split failed for %s", source_path)
 
-        caption = (result.title or "")[:1024]
+        # Who posted it and what they wrote, on whichever message comes first.
+        caption = build_caption(result.meta)
         caption_used = False
         sent_anything = False
 
@@ -486,7 +495,7 @@ async def _download_and_send(
                         posted = await message.answer_photo(
                             FSInputFile(chunk[0]),
                             caption=cap,
-                            parse_mode=None,
+                            parse_mode=_CAPTION_MODE,
                             reply_parameters=_reply_to(message),
                         )
                 else:
@@ -502,7 +511,7 @@ async def _download_and_send(
                             InputMediaPhoto(
                                 media=FSInputFile(p),
                                 caption=(cap if j == 0 else None),
-                                parse_mode=None,
+                                parse_mode=_CAPTION_MODE,
                             )
                             for j, p in enumerate(chunk)
                         ]
@@ -527,7 +536,7 @@ async def _download_and_send(
                     posted = await message.answer_document(
                         files[0],
                         caption=cap,
-                        parse_mode=None,
+                        parse_mode=_CAPTION_MODE,
                         disable_content_type_detection=True,
                         reply_parameters=_reply_to(message),
                     )
@@ -539,7 +548,7 @@ async def _download_and_send(
                             InputMediaDocument(
                                 media=f,
                                 caption=(cap if j == len(files) - 1 else None),
-                                parse_mode=None,
+                                parse_mode=_CAPTION_MODE,
                                 disable_content_type_detection=True,
                             )
                             for j, f in enumerate(files)
@@ -607,7 +616,7 @@ async def _download_and_send(
                         FSInputFile(p),
                         caption=f"{cap}\n{label}" if (cap and i == 1) else label,
                         supports_streaming=True,
-                        parse_mode=None,
+                        parse_mode=_CAPTION_MODE,
                         reply_parameters=_reply_to(message),
                     )
                     sent_anything = True
@@ -617,7 +626,7 @@ async def _download_and_send(
                 FSInputFile(send_path),
                 caption=cap,
                 supports_streaming=True,
-                parse_mode=None,
+                parse_mode=_CAPTION_MODE,
                 reply_parameters=_reply_to(message),
             )
             _remember(sent_media, posted)

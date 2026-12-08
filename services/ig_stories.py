@@ -118,6 +118,19 @@ def canonical_post_url(url: str) -> str | None:
     return f"https://www.instagram.com/{kind}/{m.group('code')}/"
 
 
+def story_owner(url: str) -> str | None:
+    """The username in a stories/<username>/ link; None for anything else,
+    highlights included (their links name no account)."""
+    m = _STORY_URL_RE.search(url)
+    return m.group("username") if m else None
+
+
+def highlight_url(url: str) -> str | None:
+    """The canonical stories/highlights/<id>/ link, or None."""
+    m = _HIGHLIGHT_URL_RE.search(url)
+    return f"https://www.instagram.com/stories/highlights/{m.group('id')}/" if m else None
+
+
 class StoriesClient:
     """Async client wrapping the saveinsta.to anonymous downloader."""
 
