@@ -7,7 +7,7 @@ from pathlib import Path
 
 from aiogram import F, Router
 from aiogram.enums import ChatAction
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (
     FSInputFile,
@@ -222,8 +222,11 @@ def _cached_media(item: CachedItem, caption: str | None) -> InputMediaPhoto | In
 
 async def _send_cached_group(message: Message, items: list[CachedItem], caption: str | None) -> None:
     if len(items) > 1:
+        # Same caption placement as the first send: under a photo/video album,
+        # or on the last file of a file album (a file's caption sits under it).
+        at = len(items) - 1 if items[0].kind == "document" else 0
         await message.answer_media_group(
-            [_cached_media(item, caption if j == 0 else None) for j, item in enumerate(items)],
+            [_cached_media(item, caption if j == at else None) for j, item in enumerate(items)],
             reply_parameters=_reply_to(message),
         )
         return
@@ -248,7 +251,7 @@ async def _send_cached(message: Message, cached: CachedMedia) -> bool:
 
     An album holds at most 10 items and can't mix files with photos/videos, so
     this replays the way the media first went out: photos/videos in albums of
-    up to 10, then the full-resolution files in albums of their own.
+    up to 10, full-resolution files in albums of their own.
     """
     visual = [i for i in cached.items if i.kind != "document"]
     files = [i for i in cached.items if i.kind == "document"]
@@ -401,6 +404,10 @@ async def _download_and_send(
 
             photo_paths = [p for p in work_paths if _is_image(p)]
             video_paths = [p for p in work_paths if not _is_image(p)]
+            # Photos with a full-resolution original (TikTok photo posts) go out
+            # as files instead — Telegram re-encodes photos and caps them at 2560 px.
+            file_paths = [p for p in photo_paths if p in result.original_files]
+            photo_paths = [p for p in photo_paths if p not in result.original_files]
 
             # Compression and splitting are the CPU/RAM-heavy steps, so they
             # stay inside the semaphore. The Telegram uploads below run outside
@@ -506,43 +513,43 @@ async def _download_and_send(
                 caption_used = True
                 sent_anything = True
 
-        # --- Full-resolution originals as files (TikTok photo posts) ---
-        # Telegram re-encodes photos and caps them at 2560 px; a file arrives
-        # byte for byte. Files can't share an album with photos, so they follow
-        # as their own album. Telegram only fetches PDF/ZIP/GIF documents by
-        # URL, so these are always uploaded. They're the extra: if they fail,
-        # the photos already in the chat stand and the user is told.
-        partial_note: str | None = None
-        originals = [p for p in photo_paths if p in result.original_files]
-        if originals:
+        # --- Full-resolution photos as files (TikTok photo posts) ---
+        # A file arrives byte for byte, where a photo would be re-encoded and
+        # shrunk. Telegram only fetches PDF/ZIP/GIF documents by URL, so these
+        # are always uploaded.
+        if file_paths:
             await message.bot.send_chat_action(message.chat.id, ChatAction.UPLOAD_DOCUMENT)
-            try:
-                for chunk_start in range(0, len(originals), 10):
-                    files = [
-                        FSInputFile(p, filename=result.original_files[p])
-                        for p in originals[chunk_start:chunk_start + 10]
-                    ]
-                    if len(files) == 1:
-                        posted = await message.answer_document(
-                            files[0],
-                            disable_content_type_detection=True,
-                            reply_parameters=_reply_to(message),
-                        )
-                    else:
-                        posted = await message.answer_media_group(
-                            [
-                                InputMediaDocument(media=f, disable_content_type_detection=True)
-                                for f in files
-                            ],
-                            reply_parameters=_reply_to(message),
-                        )
-                    _remember(sent_media, posted)
-                    sent_anything = True
-                logger.info("Uploaded %d full-resolution original(s) as files", len(originals))
-            except TelegramAPIError as e:
-                logger.warning("Full-resolution files failed to send: %s", e)
-                cacheable = False  # a replay would be missing the files
-                partial_note = "Sent the photos, but the full-resolution files failed to upload."
+            for chunk_start in range(0, len(file_paths), 10):
+                chunk = file_paths[chunk_start:chunk_start + 10]
+                cap = (caption or None) if not caption_used else None
+                files = [FSInputFile(p, filename=result.original_files[p]) for p in chunk]
+                if len(files) == 1:
+                    posted = await message.answer_document(
+                        files[0],
+                        caption=cap,
+                        parse_mode=None,
+                        disable_content_type_detection=True,
+                        reply_parameters=_reply_to(message),
+                    )
+                else:
+                    # A file's caption shows right under it, so the post's text
+                    # goes on the last file — where an album caption would sit.
+                    posted = await message.answer_media_group(
+                        [
+                            InputMediaDocument(
+                                media=f,
+                                caption=(cap if j == len(files) - 1 else None),
+                                parse_mode=None,
+                                disable_content_type_detection=True,
+                            )
+                            for j, f in enumerate(files)
+                        ],
+                        reply_parameters=_reply_to(message),
+                    )
+                _remember(sent_media, posted)
+                caption_used = True
+                sent_anything = True
+            logger.info("Uploaded %d full-resolution photo(s) as files", len(file_paths))
 
         # --- Send videos ---
         for send_path, part_label, via_mtproto in send_items:
@@ -619,7 +626,7 @@ async def _download_and_send(
         if sent_anything:
             if cacheable and sent_media:
                 file_cache.put(cache_key, sent_media, caption or None)
-            return partial_note
+            return None
         direct_urls = await get_direct_urls(url, settings)
         lines = ["Could not send the file (splitting failed). Download links:"]
         for u in direct_urls[:5]:

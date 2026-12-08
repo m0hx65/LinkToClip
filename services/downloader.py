@@ -332,10 +332,11 @@ class DownloadResult:
     # bandwidth at all (Render and friends bill egress only). Empty for yt-dlp
     # results, whose formats are fragmented/expiring and not URL-sendable.
     source_urls: dict[Path, str] = field(default_factory=dict)
-    # Photos to also send as files, mapped to the file name to show. Telegram
-    # re-encodes every photo and shrinks it to 2560 px on the long side, while
-    # a file arrives byte for byte — the only way a full-resolution original
-    # (TikTok photo posts are often 2160×3840) reaches the chat intact.
+    # Photos to send as files instead of photos, mapped to the file name to
+    # show. Telegram re-encodes every photo and shrinks it to 2560 px on the
+    # long side, while a file arrives byte for byte — the only way a
+    # full-resolution original (TikTok photo posts are often 2160×3840)
+    # reaches the chat intact.
     original_files: dict[Path, str] = field(default_factory=dict)
 
 
@@ -651,7 +652,7 @@ async def _resolve_tiktok_url(url: str) -> str:
 def _tiktok_result(
     paths: list[Path], title: str | None, sources: dict[Path, str], url: str
 ) -> DownloadResult:
-    """A TikTok DownloadResult; photo posts also get their originals as files."""
+    """A TikTok DownloadResult; photo-post slides are marked to go out as files."""
     ref = tiktok_web.parse_post_url(url)
     stem = f"tiktok_{ref.post_id}" if ref else "tiktok"
     photos = [p for p in paths if p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp")]

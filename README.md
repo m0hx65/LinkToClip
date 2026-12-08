@@ -19,7 +19,7 @@ A Telegram bot that downloads videos and photos from Instagram, TikTok, X (Twitt
 ## ✨ Features
 
 - **Instagram** — reels, posts, photo carousels, **stories & highlights** — all served anonymously first (no login or cookies needed for public content, even from cloud IPs)
-- **TikTok** — videos **and photo-mode posts**, from cloud/datacenter IPs without cookies. Photo posts arrive as an album to look at **plus the original full-resolution files** (often 2160×3840, no watermark) — Telegram re-encodes photos and shrinks them to 2560 px, files arrive byte for byte
+- **TikTok** — videos **and photo-mode posts**, from cloud/datacenter IPs without cookies. Photo posts arrive as the **original full-resolution files** (often 2160×3840, no watermark) rather than as photos — Telegram re-encodes photos and shrinks them to 2560 px, files arrive byte for byte
 - **X / Twitter** — grabs **every attachment in a tweet**: photos, videos, GIFs, and mixed photo+video posts; fast path through the fxtwitter API
 - **Multiple links per message** — paste up to 10 links in one message; each is downloaded and sent in order, and one bad link doesn't stop the rest
 - **YouTube** — picks the highest-resolution H.264 stream so videos play everywhere, including iOS
@@ -57,7 +57,7 @@ flowchart LR
 - **Long polling** — updates arrive via `getUpdates`; no webhook or public URL required.
 - **Health endpoint** — on hosts like Render, a tiny HTTP server answers `GET /` → `ok` so the platform sees the process as healthy.
 - **Repeat links** — an in-memory cache maps each link to the `file_id` Telegram assigned, so sending the same link again re-delivers it with no resolver call, no download and no upload, at any size. Keys ignore per-share tracking parameters (`?igsh=`, `?t=`), so the same reel shared by two people is one entry. The cache is cleared by a restart or an idle spin-down, and links delivered as split parts or MTProto uploads aren't cached (no Bot API `file_id` comes back from those).
-- **Bandwidth** — when the media came from a public CDN (Instagram, TikTok, X) and fits the Bot API's URL-send cap of 20 MB (5 MB for photos), the bot passes Telegram the origin URL instead of re-uploading the bytes. Telegram fetches it directly, so the host serves no outbound traffic at all — which matters on metered plans like Render's. Anything larger, plus every yt-dlp result, is uploaded from disk as before; if Telegram declines the URL for any reason the already-downloaded file is uploaded instead, so this is invisible when it doesn't apply.
+- **Bandwidth** — when the media came from a public CDN (Instagram, X) and fits the Bot API's URL-send cap of 20 MB (5 MB for photos), the bot passes Telegram the origin URL instead of re-uploading the bytes. Telegram fetches it directly, so the host serves no outbound traffic at all — which matters on metered plans like Render's. Anything larger, every yt-dlp result, and TikTok media (cookie-bound video URLs, photo posts sent as files) is uploaded from disk; if Telegram declines the URL for any reason the already-downloaded file is uploaded instead, so this is invisible when it doesn't apply.
 - **Performance** — one pooled HTTP session with DNS caching across all downloaders, HLS/DASH fragments fetched 4-wide, carousel/story items downloaded concurrently, and uploads run outside the download queue slot so the next request starts immediately.
 
 ---
@@ -131,7 +131,7 @@ All configuration is via environment variables (or a local `.env` file — see [
 
 > ⚠️ Run **one** process per `BOT_TOKEN`. A second poller (e.g. a local run alongside the deployed bot) causes `TelegramConflictError`.
 
-> 💸 Render bills **outbound** bandwidth only (5 GB/month free on Hobby, then $0.15/GB) — downloading from Instagram or TikTok is free, sending to Telegram is not. Most clips avoid that charge entirely via the URL-send path described above; what still costs egress is anything over 20 MB, which is uploaded from the host. If a month runs hot, `MTPROTO_MAX_FILE_BYTES` caps the largest single upload.
+> 💸 Render bills **outbound** bandwidth only (5 GB/month free on Hobby, then $0.15/GB) — downloading from Instagram or TikTok is free, sending to Telegram is not. Most Instagram and X clips avoid that charge entirely via the URL-send path described above; what still costs egress is anything over 20 MB and all TikTok media, which are uploaded from the host. If a month runs hot, `MTPROTO_MAX_FILE_BYTES` caps the largest single upload.
 
 ### Railway / other hosts
 
@@ -144,7 +144,7 @@ Same recipe: provide `BOT_TOKEN`, prefer the Docker image (ffmpeg included), and
 - **Memory** — downloads stream to disk in 1 MB chunks and yt-dlp fetches at most 4 fragments at a time. On free/small tiers keep `MAX_CONCURRENT_DOWNLOADS=1` and `ENABLE_COMPRESSION=false`.
 - **Disk** — partial files from failed downloads are swept automatically after 2 hours; no cron needed.
 - **Instagram** — all content types route through the anonymous saveinsta.to downloader first, so public posts/reels/stories work from datacenter IPs without cookies. `COOKIES_FILE` only matters for private-account content via the yt-dlp fallback.
-- **TikTok** — media comes from the JSON TikTok embeds in each post page, fetched with a Chrome-impersonating client (`curl_cffi`); the proof-of-work page TikTok sometimes shows cloud IPs is solved automatically. Photo-post slides are on public CDN URLs, so Telegram fetches the album itself; the full-resolution files that follow are uploaded (Telegram won't fetch image documents by URL), costing their size in egress — typically 0.3–3 MB per slide. Video URLs are tied to the page's cookies, so videos are uploaded too.
+- **TikTok** — media comes from the JSON TikTok embeds in each post page, fetched with a Chrome-impersonating client (`curl_cffi`); the proof-of-work page TikTok sometimes shows cloud IPs is solved automatically. Photo-post slides go out as files to keep full resolution, and Telegram won't fetch image files by URL, so they're uploaded — costing their size in egress, typically 0.3–3 MB per slide. Video URLs are tied to the page's cookies, so videos are uploaded too.
 - **yt-dlp** — platforms change constantly; if extractions start failing, upgrade `yt-dlp` first (`pip install -U yt-dlp`).
 
 ---
